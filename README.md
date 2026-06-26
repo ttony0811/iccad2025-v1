@@ -59,3 +59,96 @@ B. 閘門注意力機制 (Gated Edge Attention):
 當 Imitation 遇到瓶頸時，啟動 PPO 訓練腳本 (train_ppo.py 待建構)。
 
 關鍵: 將官方的 Evaluator 分數 (包含 HPWL, Area Penalty, Soft-violation Exponential Penalty) 直接寫成 Reward 函數，讓模型在連續座標空間中自主微調，找出超越 Heuristic 老師的全新排版。
+-----------------------------------------------------------------------------------------------------------------------------------------------------------
+# FloorSet RL Training Notes
+
+This workspace keeps the active contest solver (`my_optimizer.py`) separate from
+the RL experiment scaffold.
+
+## Paper-to-FloorSet mapping
+
+- State: block graph, block features, current block id, placed mask, available grid cells.
+- Action: choose one grid cell for the current block.
+- Transition: place that block, then move to the next block.
+- Reward: zero during intermediate steps, final reward is a negative proxy cost.
+- Proxy cost for FloorSet: HPWL + bbox area + overlap/immutable penalties.
+- Legalization: hard-constraint repair in `rl_floorset/legalization_interface.py`.
+
+The Google `circuit_training` repo is cloned for reference at:
+
+`/home/college_lab/lab2026/s113501026/FloorSet/external/circuit_training`
+
+It uses TensorFlow/TF-Agents, a placement cost binary, and DREAMPlace support.
+For this contest, the scaffold is FloorSet-native and PyTorch-based because the
+official environment already provides PyTorch and FloorSet tensors.
+
+## Files
+
+- `rl_floorset/adapter.py`: converts official tensors into a compact instance.
+- `rl_floorset/env.py`: sequential grid-placement environment.
+- `rl_floorset/model.py`: small edge-message-passing policy/value network.
+- `rl_floorset/train_imitation.py`: imitation pretraining from FloorSet labels.
+- `rl_floorset/legalization_interface.py`: RL/raw placement legalizer.
+- `rl_floorset/smoke_test_legalization.py`: tiny hard-constraint smoke test.
+- `rl_optimizer_template.py`: official `FloorplanOptimizer` integration example.
+- `hybrid_optimizer.py`: experimental guardrail that returns the heuristic
+  baseline unless the legalized RL candidate has a better proxy score.
+
+## Quick smoke commands
+
+```bash
+cd /home/college_lab/lab2026/s113501026/FloorSet/iccad2026contest
+/home/college_lab/lab2026/s113501026/conda-envs/iccad-py313/bin/python -m py_compile rl_optimizer_template.py rl_floorset/*.py
+/home/college_lab/lab2026/s113501026/conda-envs/iccad-py313/bin/python -m rl_floorset.smoke_test_legalization
+/home/college_lab/lab2026/s113501026/conda-envs/iccad-py313/bin/python rl_floorset/train_imitation.py --source validation --num-samples 2 --epochs 1 --checkpoint rl_floorset/checkpoints/validation_smoke.pt
+/home/college_lab/lab2026/s113501026/conda-envs/iccad-py313/bin/python iccad2026_evaluate.py --evaluate hybrid_optimizer.py --test-id 0
+```
+
+## Imitation Experiments
+
+The current RL path supports configurable grid resolution and GNN depth.  Use
+heuristic teacher checkpoints for warm starts:
+
+```bash
+/home/college_lab/lab2026/s113501026/conda-envs/iccad-py313/bin/python \
+rl_floorset/train_imitation.py \
+--source training \
+--teacher heuristic \
+--num-samples 300 \
+--epochs 5 \
+--grid-cols 64 \
+--grid-rows 64 \
+--message-layers 4 \
+--hidden-dim 128 \
+--label-smoothing 0.02 \
+--shuffle \
+--checkpoint rl_floorset/checkpoints/v3_grid64_l4_300.pt
+```
+
+Then attach and test:
+
+```bash
+cp rl_floorset/checkpoints/v3_grid64_l4_300.pt rl_floorset/checkpoints/imitation_policy.pt
+/home/college_lab/lab2026/s113501026/conda-envs/iccad-py313/bin/python iccad2026_evaluate.py --evaluate rl_optimizer_template.py --test-id 0
+/home/college_lab/lab2026/s113501026/conda-envs/iccad-py313/bin/python iccad2026_evaluate.py --evaluate hybrid_optimizer.py --test-id 0
+```
+
+The real training source is selected with `--source training`. It may take much
+longer to initialize because the FloorSet training split is large.
+
+## Integration contract
+
+The RL side should output raw positions in official order:
+
+`raw_positions: torch.Tensor` with shape `[block_count, 4] = [x, y, w, h]`
+
+The legalization side must return:
+
+`list[tuple[float, float, float, float]]`
+
+and must satisfy:
+
+- no overlap
+- soft block area within 1 percent
+- fixed-shape block dimensions equal `target_positions[:, 2:4]`
+- preplaced block `(x, y, w, h)` equal `target_positions`
